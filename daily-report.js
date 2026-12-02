@@ -911,10 +911,16 @@ function classifyOneResponse(r, language, qMap, questionIds, outcomeIds, catalog
     }
     rec.dropPos = maxPos;
     rec.answeredPos = answeredPos;   // compact list of answered question indices
-    return rec;
+    // Do NOT return here. Fall through so partials also get DUN/district, lenses and
+    // outcome flags for whatever they answered — this powers the all-who-answered
+    // report analysis layer. Dashboard aggregates stay completed-only because the
+    // aggregation loop filters on rec.status, and outcomeRows/questionRows are pushed
+    // only in the completed-only section. So nothing on the dashboard changes.
   }
 
-  // Completed: full classification (identical logic to the original loop)
+  // Full classification. Runs for completed responses, and for partials too (their
+  // unanswered fields come back null). getAnswerText returns null for any question a
+  // partial did not reach, so this is safe for incomplete responses.
   const dunText = getAnswerText(r, questionIds.dunIsland, qMap) || getAnswerText(r, questionIds.dunSeberang, qMap);
   const dunKey = matchDUN(dunText);
   rec.hadDun = !!dunText;
@@ -1048,6 +1054,22 @@ function aggregateRecords(records, qMapsByLang) {
       result.byDate[rec.date].started++;
     }
 
+    // ── All-who-answered analysis layer (report only; dashboard unaffected) ──────
+    // Every response that passed the compulsory location question carries a DUN, so
+    // it can be placed on the Island (MBPP) or Mainland (MBSP). Include it here with
+    // geography + lenses + outcome flags, whether completed or partial. The dashboard
+    // never reads analysisRows, so its completed-only figures do not change.
+    if (rec.district && rec.o && Object.keys(rec.o).length > 0) {
+      result.analysisRows.push({
+        s: rec.status === "completed" ? 1 : 0,          // 1 = completed, 0 = partial
+        dist: rec.district,
+        isl: ISLAND_DISTRICTS.has(rec.district) ? 1 : 0, // 1 = Island/MBPP, 0 = Mainland/MBSP
+        g: rec.gender || null, a: rec.ageGroup || null, i: rec.income || null,
+        u: rec.urbanRural || null, d: rec.disabled ? 1 : 0, m: rec.refugee ? 1 : 0,
+        h: rec.housing || null, o: rec.o,
+      });
+    }
+
     if (rec.status !== "completed") {
       // drop-off accumulation for partials
       if (typeof rec.dropPos === "number" && rec.dropPos >= 0) {
@@ -1074,6 +1096,25 @@ function aggregateRecords(records, qMapsByLang) {
       result.noDistrict++;
     }
     if (rec.dun) result.byDUN[rec.dun] = (result.byDUN[rec.dun] || 0) + 1;
+
+    // ── Per-council split (island = MBPP, mainland = MBSP) ──────────────────────
+    // district is set only for completed records with a matched DUN. Island vs
+    // mainland from ISLAND_DISTRICTS. branch: which module this response did
+    // (parent-only completions count as "parent").
+    {
+      const side = district ? (ISLAND_DISTRICTS.has(district) ? "island" : "mainland") : null;
+      if (!side) {
+        result.councilSplit.notStated.completed++;
+      } else {
+        const cs = result.councilSplit[side];
+        cs.completed++;
+        cs.urbanRural[urbanRural || "Not classified"]++;
+        const b = rec.branch || "parent";
+        if (cs.branch[b] !== undefined) cs.branch[b]++;
+        if (gender && cs.byGender[gender] !== undefined) cs.byGender[gender]++;
+        if (ageGroup && cs.byAge[ageGroup] !== undefined) cs.byAge[ageGroup]++;
+      }
+    }
 
     if (gender) {
       result.byGender[gender]++;
@@ -1366,6 +1407,15 @@ function buildEmptyResult() {
     disparity: {},
     // Per-DUN completed-response counts for the Local Gaps tab
     byDUN: {},
+    // Per-council split (island = MBPP, mainland = MBSP) for separate council reports.
+    // Completed responses only: district/urbanRural/branch are known for completed
+    // records (they answered the location question). Partials have no district, so
+    // "started" cannot be split by council - reported Penang-wide only.
+    councilSplit: {
+      island:    { council:"MBPP", completed:0, urbanRural:{ Urban:0,"Peri-urban":0,Rural:0,"Not classified":0 }, branch:{ parent:0, child:0, under10:0, pregnant:0 }, byGender:{ Male:0, Female:0 }, byAge:{ "10-12":0,"13-16":0,"17":0 } },
+      mainland:  { council:"MBSP", completed:0, urbanRural:{ Urban:0,"Peri-urban":0,Rural:0,"Not classified":0 }, branch:{ parent:0, child:0, under10:0, pregnant:0 }, byGender:{ Male:0, Female:0 }, byAge:{ "10-12":0,"13-16":0,"17":0 } },
+      notStated: { council:"Unknown (no district)", completed:0 },
+    },
     // Refugee/Stateless/Undocumented - monitored count with single-lens breakdowns (no quota)
     migration: {
       total: 0,
@@ -1375,6 +1425,10 @@ function buildEmptyResult() {
       byIncome: { B40:0, M40:0, T20:0, "Not stated":0 },
     },
     outcomeRows: [],
+    // All-who-answered analysis layer for the council reports: one row per response
+    // (completed OR partial) that passed the location question, carrying district +
+    // island flag + lenses + outcome flags. Report-only; the dashboard ignores it.
+    analysisRows: [],
     // Per-response coded answers for the question-by-question browser (live lens filtering)
     questionRows: [],
     outcomeMeta: Object.fromEntries(SCORED_OUTCOMES.map(o => [o.id, { short:o.short, ro:o.ro, domain:o.domain, module:o.module }])),
@@ -1779,6 +1833,11 @@ async function main() {
   console.log(`Districts:`, JSON.stringify(Object.fromEntries(Object.entries(classified.crossTab).map(([d,v])=>[d,Object.values(v).reduce((a,b)=>a+b,0)]))));
   console.log(`Ethnicity:`, JSON.stringify(Object.fromEntries(["Malay","Chinese","Indian","Others"].map(e=>[e,Object.values(classified.crossTab).reduce((s,d)=>s+(d[e]||0),0)]))));
   console.log(`noDistrict: ${classified.noDistrict}`);
+  const _cs = classified.councilSplit;
+  console.log(`Council split (completed): Island/MBPP ${_cs.island.completed} (child ${_cs.island.branch.child}), Mainland/MBSP ${_cs.mainland.completed} (child ${_cs.mainland.branch.child}), no-district ${_cs.notStated.completed}`);
+  const _ar = classified.analysisRows || [];
+  const _n = (f) => _ar.filter(f).length;
+  console.log(`Analysis layer (all who answered, has DUN): ${_ar.length} rows — Island ${_n(r=>r.isl===1)}, Mainland ${_n(r=>r.isl===0)}; completed ${_n(r=>r.s===1)}, partial ${_n(r=>r.s===0)}`);
   console.log(`CRG sign-ups: ${classified.crg.total} total (${classified.crg.eligible1316} aged 13-16, the eligible band) | by district: ${JSON.stringify(classified.crg.byDistrict)}`);
 
   // Intersectional outcomes summary (overall concerning rates)
